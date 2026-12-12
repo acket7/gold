@@ -52,8 +52,9 @@ TZ_OFFSET_HOURS = max(-12, min(14, safe_int_env("TZ_OFFSET_HOURS", 10)))
 LOCAL_TZ = datetime.timezone(datetime.timedelta(hours=TZ_OFFSET_HOURS))
 TZ_LABEL = f"UTC{TZ_OFFSET_HOURS:+d}"
 
-REPORT_INTERVAL_SEC = max(600, safe_int_env("REPORT_INTERVAL_SEC", 14400))     # Раз в 4 часа по умолчанию
-WAIT_MSG_INTERVAL_SEC = max(600, safe_int_env("WAIT_MSG_INTERVAL_SEC", 7200))   # Раз в 2 часа по умолчанию
+REPORT_INTERVAL_SEC = max(60, safe_int_env("REPORT_INTERVAL_SEC", 600))       # Раз в 10 минут (как у BTC-бота)
+WAIT_MSG_INTERVAL_SEC = max(60, safe_int_env("WAIT_MSG_INTERVAL_SEC", 600))   # Раз в 10 минут (как у BTC-бота)
+AI_CHECK_INTERVAL_SEC = max(300, safe_int_env("AI_CHECK_INTERVAL_SEC", 7200)) # Раз в 2 часа (12/сутки, чтобы укладываться в Free Tier 20/сутки)
 
 DEMO_MODE = os.getenv("BYBIT_DEMO", "true").lower() in ("1", "true", "yes")
 if DEMO_MODE:
@@ -81,7 +82,7 @@ if not API_KEY or not API_SECRET:
     print(f"WARNING: API ключи Bybit ({env_hint}) не установлены!")
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
-GEMINI_MODEL = (os.getenv("GEMINI_MODEL") or "gemini-4-hydrogen").strip()
+GEMINI_MODEL = (os.getenv("GEMINI_MODEL") or "gemini-3.5-flash-lite").strip()
 GEMINI_TIMEOUT_SEC = max(5, safe_int_env("GEMINI_TIMEOUT_SEC", 30))
 BYBIT_PROXY = os.getenv("BYBIT_PROXY") or os.getenv("BYBIT_HTTP_PROXY")
 
@@ -202,6 +203,10 @@ def load_state():
         "auto_trade": False,
         "auto_paused": False,
         "ai_pause_until": 0.0,
+        "ai_quota_blocked_until": 0.0,
+        "ai_quota_notified_until": 0.0,
+        "ai_quota_model": "",
+        "last_ai_check_at": 0.0,
         "last_ai_sentiment": "",
         "rr_ratio": 2.0,              # Соотношение риск:прибыль (по умолчанию 1:2)
         "risk_percent": 2.0,          # Фиксированный риск на сделку (% от бюджета)
@@ -229,7 +234,7 @@ def load_state():
         "last_known_upnl": 0.0,
         "last_error_text": "",
         "error_notified": False,
-        "pause_notified_until": 0.0,
+        "last_pause_msg": 0.0,
         "aggression": "normal"
     }
     if os.path.exists(STATE_FILE):
@@ -242,7 +247,7 @@ def load_state():
                 if k not in data:
                     data[k] = v
             # Удаляем устаревшие ключи от старых версий
-            for legacy_k in ("step", "max_dca", "dynamic_step", "lowest_price", "trade_direction", "waiting_entry_notified", "base_price"):
+            for legacy_k in ("step", "max_dca", "dynamic_step", "lowest_price", "trade_direction", "waiting_entry_notified", "base_price", "pause_notified_until"):
                 data.pop(legacy_k, None)
             return data
         except Exception as e:
@@ -458,6 +463,19 @@ def _call_gemini_with_timeout(prompt, timeout_sec=GEMINI_TIMEOUT_SEC):
         raise box["err"]
     return box["resp"]
 
+def _parse_gemini_retry_delay_sec(err_str):
+    m = re.search(r"retryDelay['\"]?\s*:\s*['\"]?(\d+(?:\.\d+)?)s", err_str)
+    if m:
+        return max(300, min(86400, int(float(m.group(1))) + 60))
+    m2 = re.search(r"retry in\s+(?:(\d+)h)?(?:(\d+)m)?(\d+(?:\.\d+)?)s", err_str, re.IGNORECASE)
+    if m2:
+        hrs = int(m2.group(1) or 0)
+        mins = int(m2.group(2) or 0)
+        secs = float(m2.group(3) or 0)
+        total = int(hrs * 3600 + mins * 60 + secs) + 60
+        return max(300, min(86400, total))
+    return 14400
+
 def analyze_sentiment(news_text, rsi, atr, current_price):
     if not gemini_client:
         return "ERROR_NO_KEY", "GEMINI_API_KEY не установлен."
@@ -505,8 +523,24 @@ def analyze_sentiment(news_text, rsi, atr, current_price):
 
         return sentiment, translated
     except Exception as e:
-        print(f"Gemini AI error ({GEMINI_MODEL}): {e}")
-        return "ERROR", f"Ошибка Gemini API ({GEMINI_MODEL}): {e}"
+        err_str = str(e)
+        print(f"Gemini AI error ({GEMINI_MODEL}): {err_str}")
+        err_low = err_str.lower()
+        if "429" in err_str or "resource_exhausted" in err_low or "quota" in err_low:
+            delay_sec = _parse_gemini_retry_delay_sec(err_str)
+            until_ts = time.time() + delay_sec
+            until_str = format_local_dt(until_ts * 1000, "%d.%m %H:%M")
+            with state_lock:
+                state["ai_quota_blocked_until"] = until_ts
+                state["ai_quota_model"] = GEMINI_MODEL
+                state["last_ai_sentiment"] = ""
+                save_state(state)
+            return (
+                "ERROR_QUOTA",
+                f"Исчерпан дневной лимит Gemini Free Tier для {GEMINI_MODEL}. "
+                f"ИИ-фильтр поставлен на паузу до {until_str} ({TZ_LABEL})."
+            )
+        return "ERROR", f"Ошибка Gemini API ({GEMINI_MODEL}): {truncate_text(err_str, 500)}"
 
 
 # ================= БИРЖЕВЫЕ SL/TP И УТИЛИТЫ РИСК-МЕНЕДЖМЕНТА =================
@@ -976,6 +1010,25 @@ def check_keys_cmd(message):
 def check_ai_manual(message):
     if not check_auth(message):
         return
+    parts = (message.text or "").split()
+    force_check = len(parts) > 1 and parts[1].lower() == "force"
+    now_ts = time.time()
+    with state_lock:
+        quota_until = safe_float(state.get("ai_quota_blocked_until", 0.0), 0.0)
+        quota_model = state.get("ai_quota_model", "")
+        if quota_model and quota_model != GEMINI_MODEL:
+            quota_until = 0.0
+    if not force_check and now_ts < quota_until:
+        until_str = format_local_dt(quota_until * 1000, "%d.%m %H:%M")
+        bot.reply_to(
+            message,
+            f"⏳ <b>Квота Gemini ({html.escape(GEMINI_MODEL)}) временно исчерпана</b> (пауза до <b>{until_str} {TZ_LABEL}</b>).\n"
+            f"<i>Бот сейчас работает по теханализу. Чтобы проверить принудительно (если обновили ключ), введите /check_ai force</i>",
+            parse_mode="HTML",
+            disable_web_page_preview=True
+        )
+        return
+
     bot.reply_to(message, f"🧠 Собираю макро-новости и тех. анализ для золота ({SYMBOL})...")
     news = fetch_gold_news()
     klines = get_klines(SYMBOL, "60", 120)
@@ -990,12 +1043,19 @@ def check_ai_manual(message):
         current_price = 0.0
 
     sentiment, translated = analyze_sentiment(news, rsi, atr, current_price)
+    if sentiment not in ("ERROR", "ERROR_QUOTA", "ERROR_NO_KEY", "ERROR_NO_NEWS"):
+        with state_lock:
+            state["ai_quota_blocked_until"] = 0.0
+            state["ai_quota_notified_until"] = 0.0
+            state["ai_quota_model"] = ""
+            save_state(state)
     safe_report = html.escape(truncate_text(translated, 3000))
     bot.reply_to(
         message,
         f"📊 <b>Тех. данные ({SYMBOL}):</b>\nЦена: {format_price(current_price)}\nRSI(1h): {rsi:.1f}\nATR(1h): {atr:.2f}\n\n"
         f"<b>ИИ-Сентимент:</b> {html.escape(str(sentiment))}\n\n<b>Отчет ИИ:</b>\n{safe_report}",
-        parse_mode="HTML"
+        parse_mode="HTML",
+        disable_web_page_preview=True
     )
 
 @bot.message_handler(commands=['balance'])
@@ -1733,6 +1793,26 @@ def _run_ai_check_worker(current_price):
         atr_ai = calculate_atr(closed_ai)
         sentiment, translated = analyze_sentiment(news, rsi_ai, atr_ai, current_price)
 
+        if sentiment == "ERROR_QUOTA":
+            with state_lock:
+                state["last_ai_sentiment"] = ""
+                q_until = safe_float(state.get("ai_quota_blocked_until", 0.0), 0.0)
+                q_notified = safe_float(state.get("ai_quota_notified_until", 0.0), 0.0)
+                should_notify_quota = q_until > q_notified + 60.0
+                if should_notify_quota:
+                    state["ai_quota_notified_until"] = q_until
+                save_state(state)
+            if should_notify_quota:
+                bot.send_message(
+                    ALLOWED_USER_ID,
+                    f"⚠️ <b>ИИ-фильтр золота ({html.escape(GEMINI_MODEL)}):</b> {html.escape(str(translated))}\n"
+                    f"Торговля продолжается по теханализу.\n"
+                    f"<i>💡 Подсказка: в Free Tier лимит 20 запросов/день на проект. Если BTC и Gold используют один проект Google AI Studio, сделайте отдельный проект для золота или подключите Billing.</i>",
+                    parse_mode="HTML",
+                    disable_web_page_preview=True
+                )
+            return
+
         if sentiment in ("ERROR", "ERROR_NO_KEY", "ERROR_NO_NEWS"):
             with state_lock:
                 # Сбрасываем прошлый сентимент, чтобы старый NEGATIVE не заблокировал торговлю навсегда при сбое Gemini
@@ -1745,15 +1825,18 @@ def _run_ai_check_worker(current_price):
                 bot.send_message(
                     ALLOWED_USER_ID,
                     f"⚠️ <b>ИИ-фильтр золота ({html.escape(GEMINI_MODEL)}):</b> {html.escape(truncate_text(translated, 1500))}\nТорговля продолжается по теханализу.",
-                    parse_mode="HTML"
+                    parse_mode="HTML",
+                    disable_web_page_preview=True
                 )
             return
 
         now_ai = time.time()
         with state_lock:
-            prev_sentiment = state.get("last_ai_sentiment", "")
             state["last_ai_sentiment"] = sentiment
             state.pop("ai_error_notified", None)
+            state["ai_quota_blocked_until"] = 0.0
+            state["ai_quota_notified_until"] = 0.0
+            state["ai_quota_model"] = ""
             if sentiment == "NEGATIVE":
                 state["auto_paused"] = True
                 state["ai_pause_until"] = now_ai + 1800  # Минимум 30 минут реальной паузы
@@ -1763,21 +1846,18 @@ def _run_ai_check_worker(current_price):
             save_state(state)
 
         safe_ai_text = html.escape(truncate_text(translated, 3000))
-        # Пишем в Telegram только при смене сентимента или при NEGATIVE-тревоге (убираем лишний спам)
+        bot.send_message(
+            ALLOWED_USER_ID,
+            f"🧠 <b>Анализ рынка ИИ ({SYMBOL}, {html.escape(GEMINI_MODEL)})</b>\n"
+            f"Сентимент: <b>{html.escape(sentiment)}</b> | RSI(1h): {rsi_ai:.1f} | ATR: {atr_ai:.2f}\n{safe_ai_text}",
+            parse_mode="HTML",
+            disable_web_page_preview=True
+        )
         if sentiment == "NEGATIVE":
             bot.send_message(
                 ALLOWED_USER_ID,
-                f"🚨 <b>ИИ-ТРЕВОГА ({SYMBOL}, {html.escape(GEMINI_MODEL)})</b>\n"
-                f"Сентимент: <b>NEGATIVE</b> | RSI(1h): {rsi_ai:.1f} | ATR: {atr_ai:.2f}\n"
-                f"{safe_ai_text}\n\n"
-                f"⏸ Новые входы на паузе минимум 30 мин, открытая позиция под защитой SL/TP.",
-                parse_mode="HTML"
-            )
-        elif sentiment != prev_sentiment:
-            bot.send_message(
-                ALLOWED_USER_ID,
-                f"🧠 <b>ИИ-фон золота изменился: {html.escape(sentiment)}</b> ({html.escape(GEMINI_MODEL)})\n"
-                f"RSI(1h): {rsi_ai:.1f} | ATR: {atr_ai:.2f}\n{safe_ai_text}",
+                f"🚨 <b>ИИ-ТРЕВОГА ({SYMBOL})</b>\n"
+                f"Рынок негативен. Новые входы на паузе минимум 30 мин, открытая позиция под защитой SL/TP.",
                 parse_mode="HTML"
             )
     except Exception as e:
@@ -1817,8 +1897,9 @@ def _safe_market_close(side, qty_str, pos_idx):
 # ================= ОСНОВНОЙ ТОРГОВЫЙ ЦИКЛ =================
 
 def monitor_price():
-    last_ai_check = 0.0
-    last_report_time = time.time()  # Первый регулярный отчет через REPORT_INTERVAL_SEC, не сразу при рестарте
+    with state_lock:
+        last_ai_check = safe_float(state.get("last_ai_check_at", 0.0), 0.0)
+    last_report_time = 0.0  # Как в BTC-боте: первый отчет при старте и далее каждые REPORT_INTERVAL_SEC (10 мин)
 
     while True:
         try:
@@ -2185,7 +2266,7 @@ def monitor_price():
                         )
                         pos_closed_in_cycle = True
 
-            # --- РЕГУЛЯРНЫЙ ОТЧЕТ (Раз в REPORT_INTERVAL_SEC, по умолчанию 4 часа) ---
+            # --- РЕГУЛЯРНЫЙ ОТЧЕТ (Раз в REPORT_INTERVAL_SEC, по умолчанию 10 мин как у BTC-бота) ---
             if now_ts - last_report_time >= REPORT_INTERVAL_SEC:
                 last_report_time = now_ts
                 try:
@@ -2266,12 +2347,19 @@ def monitor_price():
                 auto_trade_on = bool(state.get("auto_trade"))
                 auto_paused_on = bool(state.get("auto_paused"))
                 ai_pause_until = safe_float(state.get("ai_pause_until", 0.0), 0.0)
+                ai_quota_until = safe_float(state.get("ai_quota_blocked_until", 0.0), 0.0)
+                ai_quota_model = state.get("ai_quota_model", "")
+                if ai_quota_model and ai_quota_model != GEMINI_MODEL:
+                    ai_quota_until = 0.0
                 last_ai_sent = state.get("last_ai_sentiment", "")
 
             if not pos_closed_in_cycle and auto_trade_on:
-                # Асинхронный ИИ-чек раз в 30 мин (не блокирует основной цикл!)
-                if now_ts - last_ai_check >= 1800:
+                # Асинхронный ИИ-чек раз в AI_CHECK_INTERVAL_SEC (по умолчанию 2 часа), не долбит при исчерпанной квоте
+                if now_ts >= ai_quota_until and (now_ts - last_ai_check >= AI_CHECK_INTERVAL_SEC):
                     last_ai_check = now_ts
+                    with state_lock:
+                        state["last_ai_check_at"] = now_ts
+                        save_state(state)
                     trigger_ai_check_async(current_price)
 
                 # Авто-возобновление после ИИ-паузы (строго после истечения 30 мин таймера И отсутствия NEGATIVE)
@@ -2299,7 +2387,7 @@ def monitor_price():
                     with state_lock:
                         cooldown_until = max(safe_float(state.get("dump_pause_until", 0)), safe_float(state.get("entry_cooldown_until", 0)))
                         pending_sync = bool(state.get("pending_close_sync"))
-                        pause_notified_until = safe_float(state.get("pause_notified_until", 0.0), 0.0)
+                        last_pause_msg = safe_float(state.get("last_pause_msg", 0.0), 0.0)
                         aggr = state.get("aggression", "normal")
                         last_entry_ts = state.get("last_entry_candle_ts", "")
                         last_wait_msg = safe_float(state.get("last_entry_wait_msg", 0.0), 0.0)
@@ -2307,12 +2395,12 @@ def monitor_price():
                     if pending_sync:
                         pass
                     elif now_ts < cooldown_until:
-                        if cooldown_until > pause_notified_until:
+                        if now_ts - last_pause_msg > 300:
                             rem_sec = int(cooldown_until - now_ts)
                             with state_lock:
-                                state["pause_notified_until"] = cooldown_until
+                                state["last_pause_msg"] = now_ts
                                 save_state(state)
-                            bot.send_message(ALLOWED_USER_ID, f"⏸ <b>Защитная пауза ({SYMBOL})</b>\nНовые входы приостановлены на {rem_sec // 60} мин {rem_sec % 60} сек.", parse_mode="HTML")
+                            bot.send_message(ALLOWED_USER_ID, f"⏸ <b>Пауза после закрытия/сброса ({SYMBOL})</b>\nОжидание еще {rem_sec // 60} мин {rem_sec % 60} сек...", parse_mode="HTML")
                     else:
                         klines = get_klines(SYMBOL, "15", 120)
                         should_enter, entry_reason, entry_rsi, market_trend = analyze_market_entry(klines, current_price, aggr)
